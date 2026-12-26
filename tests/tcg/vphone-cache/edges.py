@@ -7,16 +7,21 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from check import number, run
+from check import build, expected, number, run
+
+
+def assemble(tmp, name):
+    elf = tmp / f'{name}.elf'
+    obj = tmp / f'{name}.o'
+    subprocess.run(['aarch64-linux-gnu-as', '-o', obj,
+                    Path(__file__).with_name(f'{name}.S')], check=True)
+    subprocess.run(['aarch64-linux-gnu-ld', '-Ttext=0x40080000', '-o',
+                    elf, obj], check=True)
+    return elf
 
 
 def check(tmp):
-    elf = tmp / 'smp.elf'
-    obj = tmp / 'smp.o'
-    subprocess.run(['aarch64-linux-gnu-as', '-o', obj,
-                    Path(__file__).with_name('smp.S')], check=True)
-    subprocess.run(['aarch64-linux-gnu-ld', '-Ttext=0x40080000', '-o',
-                    elf, obj], check=True)
+    elf = assemble(tmp, 'smp')
     machine = dict(accel='tcg,thread=multi,tb-size=3072', smp=2)
     path = tmp / 'smp.cache'
     record = f'record:{path}'
@@ -48,6 +53,22 @@ def check(tmp):
     if 'cache rejected' not in log or number(log, 'hits'):
         raise RuntimeError('stale executable')
     print('parallel execution, relinking, CPU options, no overwrite and stale build: passed')
+
+    elf = assemble(tmp, 'fault')
+    run(elf, b'Y', '')
+    run(elf, b'Y', f'record:{tmp}/fault')
+    log = run(elf, b'Y', f'read:{tmp}/fault')
+    if number(log, 'hits') < 128:
+        raise RuntimeError(log)
+    print('64 synchronous exceptions with the exact fault PC: passed')
+
+    seed = 534
+    run(build(tmp, 1024, seed, 3), expected(1024, seed, 3), f'record:{tmp}/small')
+    log = run(build(tmp, 8192, seed, 3), expected(8192, seed, 3),
+              f'read:{tmp}/small', accel='tcg,tb-size=1')
+    if number(log, 'hits') < 4000 or number(log, 'generated') < 4 * 7000:
+        raise RuntimeError(log)
+    print('repeated replay after full TB flushes: passed')
 
 
 if __name__ == '__main__':
