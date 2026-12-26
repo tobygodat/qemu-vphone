@@ -85,7 +85,10 @@ static void a64_cache_key(CPUState *cs, GChecksum *key)
     ARMCPU *cpu = ARM_CPU(cs);
     uint64_t features[] = {
         cpu->env.features, cpu->dcz_blocksize, cpu->gm_blocksize,
-        cpu->sme_max_vq, sizeof(CPUARMState), sizeof(CPUState),
+        cpu->sve_max_vq, cpu->sve_vq.map, cpu->sme_max_vq, cpu->sme_vq.map,
+        cpu->prop_pauth, cpu->prop_pauth_impdef, cpu->prop_pauth_qarma3,
+        cpu->prop_pauth_qarma5, cpu->prop_pauth_noop,
+        sizeof(CPUARMState), sizeof(CPUState),
     };
 
     g_checksum_update(key, (const guchar *)features, sizeof(features));
