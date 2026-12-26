@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from bench import memory
 from check import build, expected, number, run
 
 
@@ -71,6 +72,34 @@ def check(tmp):
     print('repeated replay after full TB flushes: passed')
 
 
+def stage(tmp):
+    n, seed = 16384, 375
+    elf, ans = build(tmp, n, seed), expected(n, seed)
+    with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        master = Path(directory) / 'master'
+        run(elf, ans, f'record:{master}')
+        cached = tmp / 'staged'
+        shutil.copy(master, cached)
+        accepted = []
+        for path in [master, cached]:
+            mode = f'read:{path}'
+            log = run(elf, ans, mode)
+            if path == master and 'huge pages unavailable' in log:
+                if number(log, 'hits') or number(log, 'generated') < n:
+                    raise RuntimeError(log)
+                continue
+            if number(log, 'hits') < .95 * n:
+                raise RuntimeError(log)
+            accepted.append((path, mode))
+        held = build(tmp, n, seed, hold=1)
+        for path, mode in accepted:
+            for sample in memory(held, ans, mode, 2, path):
+                if sample['huge_RX_MiB'] < 4:
+                    raise RuntimeError((path, sample))
+    print('persistent master and shared staged copy: passed')
+
+
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR', '/dev/shm')) as directory:
         check(Path(directory))
+        stage(Path(directory))
