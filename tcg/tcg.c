@@ -820,6 +820,11 @@ static int tcg_out_pool_finalize(TCGContext *s)
         size_t size = sizeof(tcg_target_ulong) * p->nlong;
         uintptr_t value;
 
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_collect)) {
+            tcg_cache_pool(s->gen_tb, p->label - s->code_buf);
+        }
+#endif
         if (!l || l->nlong != p->nlong || memcmp(l->data, p->data, size)) {
             if (unlikely(a > s->code_gen_highwater)) {
                 return -1;

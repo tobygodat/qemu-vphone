@@ -178,6 +178,22 @@ void tcg_cache_exit(size_t offset, unsigned index)
     add_fixup((Fixup){ FIX_EXIT, offset, index });
 }
 
+void tcg_cache_pool(TranslationBlock *tb, size_t offset)
+{
+    for (unsigned i = 0; i < block.nfix; i++) {
+        if (block.fix[i].kind != FIX_EXIT && block.fix[i].offset + 2 == offset) {
+            return;
+        }
+    }
+    for (int n = 0; n < TB_JMP_SLOTS; n++) {
+        if (tb->jmp_insn_offset[n] != TB_JMP_OFFSET_INVALID &&
+            tb->jmp_insn_offset[n] + 6 == offset) {
+            return;
+        }
+    }
+    tcg_cache_collect = false;
+}
+
 static bool relocate(uint8_t *code, Entry *e)
 {
     Trailer *t = &writer.trailer;
@@ -451,10 +467,12 @@ static bool load_cache(int fd)
             goto fail;
         }
         floor = e->code + e->length + e->search;
-        while (index[j & mask]) {
-            j++;
+        for (unsigned probe = 0; probe < 16; probe++, j++) {
+            if (!index[j & mask]) {
+                index[j & mask] = i + 1;
+                break;
+            }
         }
-        index[j & mask] = i + 1;
     }
     if (mprotect(base, extent, PROT_READ | PROT_EXEC) ||
         mprotect(slots, TABLE_SIZE, PROT_READ)) {
@@ -503,7 +521,8 @@ TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
     if (!guest || cpu_generation != cpu_list_generation_id_get()) {
         return NULL;
     }
-    while ((id = reader.index[i++ & reader.mask])) {
+    for (unsigned probe = 0; probe < 16 && (id = reader.index[i++ & reader.mask]);
+         probe++) {
         const Entry *e = reader.entries + id - 1;
         TranslationBlock *tb;
 
