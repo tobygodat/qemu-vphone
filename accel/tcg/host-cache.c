@@ -13,6 +13,7 @@
 #ifdef TCG_HOST_CACHE
 #include "host/cpuinfo.h"
 #include "crypto/hash.h"
+#include "qemu/xxhash.h"
 
 enum { MAX_HELPERS = 8192, MAX_FIXUPS = 128, DIGEST = 32 };
 #define TABLE_SIZE (MAX_HELPERS * sizeof(void *))
@@ -52,6 +53,12 @@ static struct {
     uint32_t offsets[MAX_HELPERS];
     Trailer trailer;
 } writer;
+
+static struct {
+    const uint8_t *base, *guest;
+    const Entry *entries;
+    uint32_t *index, mask, count, helpers;
+} reader;
 
 extern const char __executable_start[], _etext[];
 bool tcg_cache_enabled;
@@ -298,6 +305,123 @@ static bool publish(void)
            link(writer.temp, writer.path) == 0;
 }
 
+static uint32_t entry_hash(uint64_t phys, uint64_t cs_base,
+                           uint32_t flags, uint32_t cflags)
+{
+    return qemu_xxhash8(phys, 0, cs_base, flags, cflags);
+}
+
+static bool valid_entry(const Entry *e, const Trailer *t, size_t floor)
+{
+    if (!e->icount || e->icount > TCG_MAX_INSNS || e->size != 4 * e->icount ||
+        (e->phys & 3) || (e->phys & ~TARGET_PAGE_MASK) + e->size > TARGET_PAGE_SIZE ||
+        (e->cflags & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
+        !e->length || !e->search || e->code < floor ||
+        (size_t)e->code + e->length + e->search > t->code_size ||
+        (size_t)e->guest + e->size > t->guest_size) {
+        return false;
+    }
+    for (int n = 0; n < TB_JMP_SLOTS; n++) {
+        if (e->reset[n] != TB_JMP_OFFSET_INVALID && e->reset[n] >= e->length) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool load_cache(int fd)
+{
+    Trailer t;
+    struct stat st;
+    uint8_t key[DIGEST], hash[DIGEST];
+    size_t extent, prefix, size, floor = 0;
+    uint8_t *area, *base;
+    const Entry *entries;
+    const uint8_t *guest;
+    const uint32_t *offsets;
+    const void **slots;
+    g_autofree uint32_t *index = NULL;
+    uint32_t mask;
+
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 077) || st.st_size < sizeof(t) + DIGEST ||
+        st.st_size > INT32_MAX || !cache_key(key)) {
+        return false;
+    }
+    size = st.st_size;
+    if (pread(fd, &t, sizeof(t), size - sizeof(t) - DIGEST) != sizeof(t) ||
+        memcmp(t.key, key, sizeof(key)) || !t.count || t.helpers > MAX_HELPERS ||
+        !t.code_size || t.code_size > INT32_MAX || t.guest_size % 4) {
+        return false;
+    }
+    extent = ROUND_UP((size_t)t.code_size, 4096);
+    prefix = ROUND_UP(TABLE_SIZE + t.count * TB_STRIDE, 4096);
+    if (prefix + extent > INT32_MAX ||
+        extent + t.count * sizeof(Entry) + t.guest_size +
+        t.helpers * sizeof(uint32_t) + sizeof(t) + DIGEST != size) {
+        return false;
+    }
+    area = mmap(NULL, prefix + size, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (area == MAP_FAILED) {
+        return false;
+    }
+    base = area + prefix;
+    if (mmap(base, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) != base ||
+        !digest(base, size - DIGEST, hash) ||
+        memcmp(hash, base + size - DIGEST, DIGEST) ||
+        memcmp(&t, base + size - DIGEST - sizeof(t), sizeof(t))) {
+        goto fail;
+    }
+    entries = (const Entry *)(base + extent);
+    guest = (const uint8_t *)(entries + t.count);
+    offsets = (const uint32_t *)(guest + t.guest_size);
+    slots = (const void **)(base - TABLE_SIZE);
+    for (unsigned i = 0; i < t.helpers; i++) {
+        uint32_t off = offsets[i];
+
+        if (off >= (uintptr_t)_etext - (uintptr_t)__executable_start) {
+            goto fail;
+        }
+        slots[i] = off == 0 ? tcg_code_gen_epilogue :
+                   off == 1 ? tcg_cache_return : __executable_start + off;
+    }
+    mask = pow2ceil(t.count * 2) - 1;
+    index = g_try_new0(uint32_t, mask + 1);
+    if (!index) {
+        goto fail;
+    }
+    for (unsigned i = 0; i < t.count; i++) {
+        const Entry *e = entries + i;
+        uint32_t j = entry_hash(e->phys, e->cs_base, e->flags, e->cflags);
+
+        if (!valid_entry(e, &t, floor)) {
+            goto fail;
+        }
+        floor = e->code + e->length + e->search;
+        while (index[j & mask]) {
+            j++;
+        }
+        index[j & mask] = i + 1;
+    }
+    if (mprotect(base, extent, PROT_READ | PROT_EXEC) ||
+        mprotect(slots, TABLE_SIZE, PROT_READ)) {
+        goto fail;
+    }
+    reader.base = base;
+    reader.guest = guest;
+    reader.entries = entries;
+    reader.index = g_steal_pointer(&index);
+    reader.mask = mask;
+    reader.count = t.count;
+    reader.helpers = t.helpers;
+    return true;
+
+ fail:
+    munmap(area, prefix + size);
+    return false;
+}
+
 void tcg_cache_account(uint64_t start)
 {
     qatomic_add(&cpu_ns, tcg_cache_time() - start);
@@ -319,7 +443,7 @@ static void cache_finish(void)
     }
     info_report("TCG_A64_CACHE generated=%" PRIu64 " cpu_ns=%" PRIu64
                 " saved=%u helpers=%u", generated, cpu_ns,
-                writer.trailer.count, writer.trailer.helpers);
+                writer.trailer.count, writer.trailer.helpers + reader.helpers);
 }
 
 void tcg_cache_start(void)
@@ -332,6 +456,17 @@ void tcg_cache_start(void)
     tcg_cache_enabled = true;
     atexit(cache_finish);
     if (!strcmp(option, "stats")) {
+        return;
+    }
+    if (g_str_has_prefix(option, "read:/")) {
+        int fd = open(option + strlen("read:"),
+                      O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0 || !load_cache(fd)) {
+            warn_report("TCG_A64_CACHE: cache rejected; using normal TCG");
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
         return;
     }
     if (g_str_has_prefix(option, "record:/") && cache_key(writer.trailer.key)) {
