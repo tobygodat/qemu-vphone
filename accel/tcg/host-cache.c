@@ -398,6 +398,24 @@ static bool valid_entry(const Entry *e, const Trailer *t, size_t floor)
     return true;
 }
 
+static bool prepare_code(void *base, size_t extent)
+{
+    if (mprotect(base, extent, PROT_READ | PROT_EXEC)) {
+        return false;
+    }
+    if (extent < HUGE_SIZE) {
+        return true;
+    }
+#ifdef MADV_COLLAPSE
+    madvise(base, extent, MADV_HUGEPAGE);
+    if (!madvise(base, QEMU_ALIGN_DOWN(extent, HUGE_SIZE), MADV_COLLAPSE)) {
+        return true;
+    }
+#endif
+    warn_report("TCG_A64_CACHE: huge pages unavailable for large code mapping");
+    return false;
+}
+
 static bool load_cache(int fd)
 {
     Trailer t;
@@ -477,16 +495,10 @@ static bool load_cache(int fd)
             }
         }
     }
-    if (mprotect(base, extent, PROT_READ | PROT_EXEC) ||
+    if (!prepare_code(base, extent) ||
         mprotect(slots, TABLE_SIZE, PROT_READ)) {
         goto fail;
     }
-    madvise(base, extent, MADV_HUGEPAGE);
-#ifdef MADV_COLLAPSE
-    if (extent >= HUGE_SIZE) {
-        madvise(base, QEMU_ALIGN_DOWN(extent, HUGE_SIZE), MADV_COLLAPSE);
-    }
-#endif
     tcg_cache_base = base;
     tcg_cache_size = t.code_size;
     reader.guest = guest;
