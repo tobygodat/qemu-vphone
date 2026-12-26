@@ -55,7 +55,7 @@ static struct {
 } writer;
 
 static struct {
-    const uint8_t *base, *guest;
+    const uint8_t *guest;
     const Entry *entries;
     uint32_t *index, mask, count, helpers;
 } reader;
@@ -66,7 +66,9 @@ bool tcg_cache_recording;
 __thread bool tcg_cache_collect;
 void (*tcg_cache_cpu_key)(CPUState *cpu, GChecksum *key);
 const void *tcg_cache_return;
-static uint64_t generated, cpu_ns;
+const uint8_t *tcg_cache_base;
+size_t tcg_cache_size;
+static uint64_t generated, cpu_ns, hits, mismatch;
 static unsigned cpu_generation;
 
 static bool digest(const void *p, size_t len, uint8_t out[DIGEST])
@@ -408,7 +410,8 @@ static bool load_cache(int fd)
         mprotect(slots, TABLE_SIZE, PROT_READ)) {
         goto fail;
     }
-    reader.base = base;
+    tcg_cache_base = base;
+    tcg_cache_size = t.code_size;
     reader.guest = guest;
     reader.entries = entries;
     reader.index = g_steal_pointer(&index);
@@ -420,6 +423,57 @@ static bool load_cache(int fd)
  fail:
     munmap(area, prefix + size);
     return false;
+}
+
+void tcg_cache_reset(void)
+{
+    if (tcg_cache_base) {
+        size_t bytes = ROUND_UP(reader.count * TB_STRIDE, 4096);
+        void *end = (void *)tcg_cache_base - TABLE_SIZE;
+
+        madvise(end - bytes, bytes, MADV_DONTNEED);
+    }
+}
+
+TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
+{
+    uint64_t phys = tb_page_addr0(key);
+    uint32_t i = entry_hash(phys, key->cs_base, key->flags, key->cflags);
+    uint32_t id;
+
+    if (!guest || cpu_generation != cpu_list_generation_id_get()) {
+        return NULL;
+    }
+    while ((id = reader.index[i++ & reader.mask])) {
+        const Entry *e = reader.entries + id - 1;
+        TranslationBlock *tb;
+
+        if (e->phys != phys || e->cs_base != key->cs_base ||
+            e->flags != key->flags || e->cflags != key->cflags) {
+            continue;
+        }
+        if (memcmp(guest, reader.guest + e->guest, e->size)) {
+            qatomic_inc(&mismatch);
+            continue;
+        }
+        tb = (void *)tcg_cache_base - TABLE_SIZE - id * TB_STRIDE;
+        if (qatomic_cmpxchg(&tb->tc.ptr, NULL, tcg_cache_base + e->code)) {
+            continue;
+        }
+        tb->tc.size = e->length;
+        tb->size = e->size;
+        tb->icount = e->icount;
+        tb->cs_base = e->cs_base;
+        tb->flags = e->flags;
+        tb->cflags = e->cflags;
+        tb_set_page_addr0(tb, phys);
+        tb_set_page_addr1(tb, -1);
+        memcpy(tb->jmp_reset_offset, e->reset, sizeof(e->reset));
+        memset(tb->jmp_insn_offset, 0xff, sizeof(tb->jmp_insn_offset));
+        qatomic_inc(&hits);
+        return tb;
+    }
+    return NULL;
 }
 
 void tcg_cache_account(uint64_t start)
@@ -442,7 +496,8 @@ static void cache_finish(void)
         }
     }
     info_report("TCG_A64_CACHE generated=%" PRIu64 " cpu_ns=%" PRIu64
-                " saved=%u helpers=%u", generated, cpu_ns,
+                " hits=%" PRIu64 " mismatch=%" PRIu64 " saved=%u helpers=%u",
+                generated, cpu_ns, hits, mismatch,
                 writer.trailer.count, writer.trailer.helpers + reader.helpers);
 }
 

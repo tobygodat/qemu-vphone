@@ -2808,6 +2808,11 @@ static bool vphone_far_tb(void)
 {
     static int on = -1;
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_base)) {
+        return true;
+    }
+#endif
     if (unlikely(on < 0)) {
         on = tcg_code_capacity() > (size_t)INT32_MAX;
     }

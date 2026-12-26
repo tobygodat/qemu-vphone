@@ -405,6 +405,18 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     tb_set_page_addr1(tb, -1);
     if (phys_pc != -1) {
         tb_lock_page0(phys_pc);
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_base)) {
+            TranslationBlock *cached = tcg_cache_lookup(tb, host_pc);
+
+            if (cached) {
+                tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+                gen_code_buf = NULL;
+                tb = cached;
+                goto link;
+            }
+        }
+#endif
     }
 
     tcg_ctx->gen_tb = tb;
@@ -580,6 +592,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
         ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
                  CODE_GEN_ALIGN));
 
+#ifdef TCG_HOST_CACHE
+ link:
+#endif
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
     tb->jmp_list_head = (uintptr_t)NULL;
@@ -637,7 +652,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     if (unlikely(existing_tb != tb)) {
         vphone_ev(VEV_TB_RACE);
 
-        tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+        if (gen_code_buf) {
+            tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+        }
         tcg_tb_remove(tb);
         return existing_tb;
     }
