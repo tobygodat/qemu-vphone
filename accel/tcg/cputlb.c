@@ -1138,7 +1138,7 @@ typedef struct {
 static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
-    int mmu_idx;
+    MMUIdxMap work;
 
     assert_cpu_is_self(cpu);
 
@@ -1146,10 +1146,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
               d.addr, d.bits, d.len, d.idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        if ((d.idxmap >> mmu_idx) & 1) {
-            tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
-        }
+    for (work = d.idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
+        tlb_flush_range_locked(cpu, ctz32(work), d.addr, d.len, d.bits);
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
