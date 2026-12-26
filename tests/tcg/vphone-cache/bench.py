@@ -53,9 +53,10 @@ def measure(elf, answer, mode):
         extra, err = p.communicate(timeout=30)
         if p.returncode or data + extra != answer:
             raise RuntimeError((data, extra, err))
-        return dict(launch_ms=(t2 - t0) / 1e6, first_ms=(t2 - t1) / 1e6,
+        return dict(process_ms=(time.monotonic_ns() - t0) / 1e6,
+                    launch_ms=(t2 - t0) / 1e6, first_ms=(t2 - t1) / 1e6,
                     repeat_ms=(t3 - t2) / 1e6,
-                    translation_cpu_ms=number(err.decode(), 'cpu_ns') / 1e6,
+                    generation_ms=number(err.decode(), 'generation_ns') / 1e6,
                     generated=number(err.decode(), 'generated'),
                     hits=number(err.decode(), 'hits'))
 
@@ -103,21 +104,33 @@ def bench(args, tmp):
                 instrumented = measure(elf, answer, 'stats')
                 if instrumented['generated'] < args.blocks:
                     raise RuntimeError(instrumented)
-                for field in ['generated', 'translation_cpu_ms']:
+                for field in ['generated', 'generation_ms']:
                     sample[field] = instrumented[field]
+            if sample['generated'] and not sample['generation_ms']:
+                raise RuntimeError(sample)
             if mode.startswith('read:') and sample['hits'] < .95 * args.blocks:
                 raise RuntimeError(sample)
             cases[mode].append(sample)
+    records = []
+    for _ in range(args.runs):
+        path = tmp / 'new-cache'
+        records.append(measure(elf, answer, f'record:{path}')['process_ms'])
+        path.unlink()
+    report('record_process_ms', records)
     held = build(tmp, args.blocks, seed, hold=1)
     result = expected(args.blocks, seed)
     for i in range(args.runs):
         for mode in modes[::(-1)**i]:
             mem[mode].extend(memory(held, result, mode, args.phones, cache))
     for mode in modes:
-        print(mode or 'off (translation CPU measured separately)')
+        print(mode or 'off (generation intervals measured separately)')
         for group in [cases[mode], mem[mode]]:
             for field in group[0]:
                 report(field, [x[field] for x in group])
+    for field in ['launch_ms', 'first_ms', 'repeat_ms']:
+        deltas = [b[field] - a[field] for a, b in zip(*cases.values())]
+        report(f'read_minus_off_{field}', deltas)
+        print(f'read faster: {sum(x < 0 for x in deltas)}/{len(deltas)}')
 
 
 if __name__ == '__main__':

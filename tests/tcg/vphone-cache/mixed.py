@@ -29,7 +29,8 @@ def main(tmp, runs):
         times = mix.parse(result.stdout, want)
         if mode.startswith('read:') and not number(result.stderr, 'hits'):
             raise RuntimeError(result.stderr)
-        return {**times, 'total': sum(times.values())}
+        return {**times, 'total': sum(times.values()),
+                'hits': number(result.stderr, 'hits')}
 
     execute(f'record:{path}')
     for i in range(runs):
@@ -38,7 +39,13 @@ def main(tmp, runs):
     for mode in modes:
         print(mode or 'off')
         for phase in results[mode][0]:
+            if phase == 'hits':
+                report('hits', [r[phase] for r in results[mode]])
+                continue
             report(f'{phase}_ms', [r[phase] / 1e6 for r in results[mode]])
+    deltas = [(b['total'] - a['total']) / 1e6 for a, b in zip(*results.values())]
+    report('read_minus_off_ms', deltas)
+    print(f'read faster: {sum(x < 0 for x in deltas)}/{len(deltas)}')
 
 
 if __name__ == '__main__':
