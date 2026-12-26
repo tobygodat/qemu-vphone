@@ -28,6 +28,10 @@ def check(tmp):
         log = run(elf, b'Y', read, **machine)
         if number(log, 'hits') < 8000:
             raise RuntimeError(log)
+    for cpu in ['max,sve-max-vq=2', 'max,pauth-noop=off,pauth-qarma5=on']:
+        log = run(elf, b'Y', read, cpu=cpu, **machine)
+        if 'cache rejected' not in log or number(log, 'hits'):
+            raise RuntimeError((cpu, log))
     log = run(elf, b'Y', record, **machine)
     if 'cannot publish' not in log or hashlib.sha256(path.read_bytes()).digest() != before:
         raise RuntimeError('overwrote an active cache')
@@ -43,7 +47,7 @@ def check(tmp):
         os.environ['QEMU'] = old
     if 'cache rejected' not in log or number(log, 'hits'):
         raise RuntimeError('stale executable')
-    print('parallel execution, relinking, no overwrite and stale build: passed')
+    print('parallel execution, relinking, CPU options, no overwrite and stale build: passed')
 
 
 if __name__ == '__main__':
