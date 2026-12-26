@@ -91,6 +91,7 @@ static bool cache_key(uint8_t key[DIGEST])
         "VPHONE_LONG_TB", "VPHONE_LONG_TB_FOLLOW", "VPHONE_FENCE",
         "VPHONE_INSN_STATS", "VPHONE_MARK", "VPHONE_FAST_CNT",
         "VPHONE_INLINE_ZVA", "VPHONE_NATIVE_FP", "VPHONE_SYSREG_STATS",
+        "VPHONE_FAST_F32",
         "SINAPIS_TCG_ADDSUB_CV", "SINAPIS_TCG_ADCS_CV",
         "FASTQVM_A64_NZCV_FUSION", "FASTQVM_A64_IR_OPT",
     };
@@ -196,9 +197,8 @@ static bool relocate(uint8_t *code, Entry *e)
         } else {
             unsigned slot = 0;
 
-            if (f->offset + 13 > e->length || p[0] != 0x49 || p[1] != 0xbb ||
-                p[10] != 0x41 || p[11] != 0xff ||
-                p[12] != (f->kind == FIX_CALL ? 0xd3 : 0xe3)) {
+            if (f->offset + 6 > e->length || p[0] != 0xff ||
+                p[1] != (f->kind == FIX_CALL ? 0x15 : 0x25)) {
                 return false;
             }
             while (slot < t->helpers && writer.offsets[slot] != f->target) {
@@ -210,9 +210,7 @@ static bool relocate(uint8_t *code, Entry *e)
             if (slot == t->helpers) {
                 writer.offsets[t->helpers++] = f->target;
             }
-            memcpy(p, "\x0f\x1f\x80\x00\x00\x00\x00\xff", 8);
-            p[8] = f->kind == FIX_CALL ? 0x15 : 0x25;
-            stl_le_p(p + 9, slot * 8 - TABLE_SIZE - end - 13);
+            stl_le_p(p + 2, slot * 8 - TABLE_SIZE - end - 6);
         }
     }
     return true;
@@ -226,7 +224,9 @@ static bool append(const void *data, size_t length)
 void tcg_cache_save(TranslationBlock *tb, size_t search)
 {
     Trailer *t = &writer.trailer;
-    unsigned total = tb->tc.size + search;
+    unsigned length = tcg_ctx->data_gen_ptr ?
+                      (void *)tcg_ctx->data_gen_ptr - tb->tc.ptr : tb->tc.size;
+    unsigned total = length + search;
     size_t pad;
     g_autofree uint8_t *copy = NULL;
     Entry e = { 0 };
@@ -245,7 +245,7 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
         total + 64 > INT32_MAX) {
         return;
     }
-    pad = ((uintptr_t)tb->tc.ptr - t->code_size) & 63;
+    pad = -t->code_size & 15;
     e.phys = tb_page_addr0(tb);
     e.cs_base = tb->cs_base;
     e.flags = tb->flags;
@@ -254,10 +254,11 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     e.guest = writer.bytes->len;
     e.size = tb->size;
     e.icount = tb->icount;
-    e.length = tb->tc.size;
+    e.length = length;
     e.search = search;
     copy = g_malloc0(pad + total);
-    memcpy(copy + pad, tb->tc.ptr, total);
+    memcpy(copy + pad, tb->tc.ptr, length);
+    memcpy(copy + pad + length, tb->tc.ptr + tb->tc.size, search);
     if (!relocate(copy + pad, &e)) {
         return;
     }

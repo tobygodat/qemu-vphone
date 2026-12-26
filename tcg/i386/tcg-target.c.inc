@@ -1168,6 +1168,9 @@ static void tcg_out_fp_movi(TCGContext *s, TCGReg ret, int64_t arg)
     } else {
         tcg_out_modrm_pool(s, OPC_MOVQ_VqWq, ret);
     }
+#ifdef TCG_HOST_CACHE
+    tcg_cache_collect = false;
+#endif
     new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
 }
 
@@ -1191,6 +1194,9 @@ static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
         return;
     }
 
+#ifdef TCG_HOST_CACHE
+    tcg_cache_collect = false;
+#endif
     if (TCG_TARGET_REG_BITS == 32 && vece < MO_64) {
         if (have_avx2) {
             tcg_out_vex_modrm_pool(s, OPC_VPBROADCASTD + vex_l, ret);
@@ -1228,6 +1234,9 @@ static void tcg_out_movi_vec(TCGContext *s, TCGType type,
 
     int rexw = (type == TCG_TYPE_I32 ? 0 : P_REXW);
     tcg_out_vex_modrm_pool(s, OPC_MOVD_VyEy + rexw, ret);
+#ifdef TCG_HOST_CACHE
+    tcg_cache_collect = false;
+#endif
     if (TCG_TARGET_REG_BITS == 64) {
         new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
     } else {
@@ -2131,12 +2140,7 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
     if (unlikely(tcg_cache_collect) &&
         (call || dest == tb_ret_addr || dest == tcg_code_gen_epilogue)) {
         tcg_cache_branch(tcg_current_code_size(s), dest, call);
-        tcg_out_opc(s, OPC_MOVL_Iv + P_REXW + LOWREGMASK(TCG_REG_R11),
-                    0, TCG_REG_R11, 0);
-        tcg_out64(s, (uintptr_t)dest);
-        tcg_out_modrm(s, OPC_GRP5, call ? EXT5_CALLN_Ev : EXT5_JMPN_Ev,
-                      TCG_REG_R11);
-        return;
+        disp = INT64_MAX;
     }
 #endif
     if (disp == (int32_t)disp) {
