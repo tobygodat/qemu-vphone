@@ -835,6 +835,9 @@ static void tcg_out_sib_offset(TCGContext *s, int r, int rm, int index,
     int mod, len;
 
     if (index < 0 && rm < 0) {
+#ifdef TCG_HOST_CACHE
+        tcg_cache_collect = false;
+#endif
         if (TCG_TARGET_REG_BITS == 64) {
             /* Try for a rip-relative addressing mode.  This has replaced
                the 32-bit-mode absolute addressing encoding.  */
@@ -1255,6 +1258,13 @@ static void tcg_out_movi_int(TCGContext *s, TCGType type,
     /* Try a 7 byte pc-relative lea before the 10 byte movq.  */
     diff = tcg_pcrel_diff(s, (const void *)arg) - 7;
     if (diff == (int32_t)diff) {
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_collect)) {
+            tcg_out_opc(s, OPC_MOVL_Iv + P_REXW + LOWREGMASK(ret), 0, ret, 0);
+            tcg_out64(s, arg);
+            return;
+        }
+#endif
         tcg_out_opc(s, OPC_LEA | P_REXW, ret, 0, 0);
         tcg_out8(s, (LOWREGMASK(ret) << 3) | 5);
         tcg_out32(s, diff);
@@ -2117,6 +2127,18 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
 {
     intptr_t disp = tcg_pcrel_diff(s, dest) - 5;
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_collect) &&
+        (call || dest == tb_ret_addr || dest == tcg_code_gen_epilogue)) {
+        tcg_cache_branch(tcg_current_code_size(s), dest, call);
+        tcg_out_opc(s, OPC_MOVL_Iv + P_REXW + LOWREGMASK(TCG_REG_R11),
+                    0, TCG_REG_R11, 0);
+        tcg_out64(s, (uintptr_t)dest);
+        tcg_out_modrm(s, OPC_GRP5, call ? EXT5_CALLN_Ev : EXT5_JMPN_Ev,
+                      TCG_REG_R11);
+        return;
+    }
+#endif
     if (disp == (int32_t)disp) {
         tcg_out_opc(s, call ? OPC_CALL_Jz : OPC_JMP_long, 0, 0, 0);
         tcg_out32(s, disp);
@@ -2216,6 +2238,14 @@ static TCGReg ldst_ra_gen(TCGContext *s, const TCGLabelQemuLdst *l, int arg)
     if (arg < 0) {
         arg = TCG_REG_RAX;
     }
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_collect)) {
+        tcg_out_opc(s, OPC_LEA | P_REXW, arg, 0, 0);
+        tcg_out8(s, (LOWREGMASK(arg) << 3) | 5);
+        tcg_out32(s, tcg_pcrel_diff(s, l->raddr) - 4);
+        return arg;
+    }
+#endif
     tcg_out_movi(s, TCG_TYPE_PTR, arg, (uintptr_t)l->raddr);
     return arg;
 }
@@ -2759,7 +2789,16 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
     if (a0 == 0) {
         tcg_out_jmp(s, tcg_code_gen_epilogue);
     } else {
-        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, a0);
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_collect)) {
+            tcg_cache_exit(tcg_current_code_size(s), a0 & TB_EXIT_MASK);
+            tcg_out_opc(s, OPC_MOVL_Iv | P_REXW, 0, 0, 0);
+            tcg_out64(s, a0);
+        } else
+#endif
+        {
+            tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, a0);
+        }
         tcg_out_jmp(s, tb_ret_addr);
     }
 }
@@ -2800,6 +2839,11 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
         new_pool_label(s, (uintptr_t)s->code_ptr, R_386_PC32, s->code_ptr, -4);
         tcg_out32(s, 0);
     }
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_collect)) {
+        tcg_out8(s, 0x90);
+    }
+#endif
     set_jmp_reset_offset(s, which);
 }
 
@@ -5388,6 +5432,9 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
     /* TB epilogue */
     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
+#ifdef TCG_HOST_CACHE
+    tcg_cache_return = tb_ret_addr;
+#endif
 
     tcg_out_addi(s, TCG_REG_CALL_STACK, stack_addend);
 

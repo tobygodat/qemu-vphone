@@ -414,6 +414,11 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
  restart_translate:
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_recording)) {
+        tcg_cache_begin(s.pc);
+    }
+#endif
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
         switch (gen_code_size) {
@@ -491,6 +496,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
 #ifdef TCG_HOST_CACHE
     if (unlikely(tcg_cache_enabled)) {
         tcg_cache_account(start);
+        if (tcg_cache_recording) {
+            tcg_cache_save(tb, search_size);
+        }
     }
 #endif
 
