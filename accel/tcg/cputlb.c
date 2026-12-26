@@ -334,12 +334,32 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
     cpu->neg.tlb.d[mmu_idx].n_used_entries--;
 }
 
+typedef struct CPUTLBAlternate {
+    uint32_t active_key;
+    uint32_t saved_key;
+    MMUIdxMap valid;
+    CPUTLBDesc d[NB_MMU_MODES];
+    CPUTLBDescFast f[NB_MMU_MODES];
+} CPUTLBAlternate;
+
+static void tlb_drop_alternate_locked(CPUState *cpu, MMUIdxMap map)
+{
+    CPUTLBAlternate *alt = cpu->neg.tlb.c.alternate;
+
+    if (alt) {
+        alt->valid &= ~map;
+    }
+}
+
 void tlb_init(CPUState *cpu)
 {
     int64_t now = get_clock_realtime();
+    const char *bank = getenv("VPHONE_TLB_ASID_BANK");
     int i;
 
     qemu_spin_init(&cpu->neg.tlb.c.lock);
+    cpu->neg.tlb.c.alternate = bank && !strcmp(bank, "1")
+        ? g_new0(CPUTLBAlternate, 1) : NULL;
 
     /* All tlbs are initialized flushed. */
     cpu->neg.tlb.c.dirty = 0;
@@ -349,18 +369,26 @@ void tlb_init(CPUState *cpu)
     }
 }
 
+static void tlb_mmu_destroy(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+{
+    g_free(fast->table);
+    g_free(desc->fulltlb);
+    g_free(desc->ng_log);
+}
+
 void tlb_destroy(CPUState *cpu)
 {
+    CPUTLBAlternate *alt = cpu->neg.tlb.c.alternate;
     int i;
 
     qemu_spin_destroy(&cpu->neg.tlb.c.lock);
     for (i = 0; i < NB_MMU_MODES; i++) {
-        CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
-        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, i);
-
-        g_free(fast->table);
-        g_free(desc->fulltlb);
+        tlb_mmu_destroy(&cpu->neg.tlb.d[i], cpu_tlb_fast(cpu, i));
+        if (alt) {
+            tlb_mmu_destroy(&alt->d[i], &alt->f[i]);
+        }
     }
+    g_free(alt);
 }
 
 /* flush_all_helper: run fn across all cpus
@@ -400,6 +428,10 @@ static void tlb_flush_mmuidx_work(CPUState *cpu, MMUIdxMap asked, int64_t asid)
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
 
+    if (asid < 0 && cpu->neg.tlb.c.alternate) {
+        cpu->neg.tlb.c.alternate->valid = 0;
+        cpu->neg.tlb.c.alternate->active_key = 0;
+    }
     all_dirty = cpu->neg.tlb.c.dirty;
     to_clean = asked & all_dirty;
     all_dirty &= ~to_clean;
@@ -482,6 +514,47 @@ static int vphone_asid_ng_on(void)
     return on;
 }
 
+static MMUIdxMap tlb_switch_alternate_locked(CPUState *cpu, uint32_t asid,
+                                             MMUIdxMap dirty, int64_t now)
+{
+    CPUTLBAlternate *alt = cpu->neg.tlb.c.alternate;
+    uint32_t key = asid + 1;
+    MMUIdxMap saved = 0;
+
+    if (alt->active_key && alt->active_key != key) {
+        for (MMUIdxMap work = dirty; work; work &= work - 1) {
+            int i = ctz32(work);
+            MMUIdxMap bit = 1u << i;
+            CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
+            CPUTLBDescFast *fast = cpu_tlb_fast(cpu, i);
+            bool hit = alt->saved_key == key && (alt->valid & bit);
+            CPUTLBDesc old;
+            CPUTLBDescFast old_fast;
+
+            if ((!hit && !desc->ng_n) ||
+                tlb_n_entries(fast) > VPHONE_NG_LOG_MAX) {
+                continue;
+            }
+            if (!alt->f[i].table) {
+                tlb_mmu_init(&alt->d[i], &alt->f[i], now);
+            } else if (!hit) {
+                tlb_mmu_flush_locked(&alt->d[i], &alt->f[i]);
+            }
+            old = *desc;
+            old_fast = *fast;
+            *desc = alt->d[i];
+            *fast = alt->f[i];
+            alt->d[i] = old;
+            alt->f[i] = old_fast;
+            saved |= bit;
+        }
+    }
+    alt->valid = saved;
+    alt->saved_key = alt->active_key;
+    alt->active_key = key;
+    return dirty & ~saved;
+}
+
 /*
  * vphone-linux: a change of address space alone, to ASID @asid
  * (tb-jmp-cache.h). The TLBs hold no ASID, so the entries of the old address
@@ -508,6 +581,9 @@ void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid, MMUIdxMap ng_map,
     now = get_clock_realtime();
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     dirty = cpu->neg.tlb.c.dirty & ng_map;
+    if (cpu->neg.tlb.c.alternate) {
+        dirty = tlb_switch_alternate_locked(cpu, asid, dirty, now);
+    }
     for (MMUIdxMap work = dirty; work != 0; work &= work - 1) {
         tlb_flush_ng_one_mmuidx_locked(cpu, ctz32(work), now);
     }
@@ -857,6 +933,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    tlb_drop_alternate_locked(cpu, idxmap);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((idxmap >> mmu_idx) & 1) {
             tlb_flush_page_locked(cpu, mmu_idx, addr);
@@ -1158,6 +1235,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
               d.addr, d.bits, d.len, d.idxmap);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    tlb_drop_alternate_locked(cpu, d.idxmap);
     for (work = d.idxmap & cpu->neg.tlb.c.dirty; work; work &= work - 1) {
         tlb_flush_range_locked(cpu, ctz32(work), d.addr, d.len, d.bits);
     }
@@ -1361,6 +1439,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
     int mmu_idx;
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    tlb_drop_alternate_locked(cpu, ALL_MMUIDX_BITS);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
         CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
