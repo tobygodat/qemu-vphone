@@ -30,6 +30,22 @@ The experimental [shared TCG host code cache](accel/tcg/host-cache.md)
 is off by default. The linked guide covers trusted local files, Linux host
 requirements, and measurements with freestanding AArch64 guests.
 
+On a Linux destination, set `VPHONE_MEMFD_SPARSE_RESTORE=1` to avoid
+populating holes when a normal precopy stream restores zero pages into
+shared `memory-backend-memfd` RAM. The default is off. QEMU checks the
+current contents with `pread` instead of faulting in the shared mapping.
+Nonzero pages and short or failed reads use the usual mapped check and
+clear. This preserves existing pages and helper mappings. It does not
+change the stream or make writable RAM shared between workers.
+
+Use a separate memfd per worker and keep writers quiescent during restore.
+The option excludes private mappings, hugetlb, guest-memfd, COLO, postcopy,
+multifd, RDMA and mapped RAM migration. Already allocated pages stay
+allocated. Reading holes through a mapping later can still allocate them.
+The extra syscall per zero record may cost time on populated destinations.
+To test on Linux, run
+`python3 tests/migration/memfd-restore.py /path/to/qemu-system-aarch64`.
+
 For a panel with a known physical density, set `apple-gfx-mmio`'s optional
 `pixels-per-inch` property with an explicit `display-modes` list. The first mode
 defines the native panel size, for example

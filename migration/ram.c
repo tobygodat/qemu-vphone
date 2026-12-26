@@ -4155,6 +4155,23 @@ static int parse_ramblocks(QEMUFile *f, ram_addr_t total_ram_bytes)
     return ret;
 }
 
+#ifdef CONFIG_LINUX
+static bool memfd_page_is_zero(RAMBlock *block, ram_addr_t addr, void *buf)
+{
+    ssize_t n;
+
+    if (!qemu_ram_is_shared(block) || block->guest_memfd >= 0 ||
+        block->page_size != qemu_real_host_page_size() ||
+        !object_dynamic_cast(memory_region_owner(block->mr),
+                             TYPE_MEMORY_BACKEND_MEMFD)) {
+        return false;
+    }
+
+    n = pread(block->fd, buf, TARGET_PAGE_SIZE, block->fd_offset + addr);
+    return n == TARGET_PAGE_SIZE && buffer_is_zero(buf, TARGET_PAGE_SIZE);
+}
+#endif
+
 /**
  * ram_load_precopy: load pages in precopy case
  *
@@ -4169,6 +4186,15 @@ static int ram_load_precopy(QEMUFile *f)
 {
     MigrationIncomingState *mis = migration_incoming_get_current();
     int flags = 0, ret = 0, invalid_flags = 0, i = 0;
+#ifdef CONFIG_LINUX
+    g_autofree uint8_t *zero_check = NULL;
+
+    if (g_strcmp0(getenv("VPHONE_MEMFD_SPARSE_RESTORE"), "1") == 0 &&
+        !migrate_multifd() && !migrate_postcopy_ram() && !migrate_rdma() &&
+        !migrate_mapped_ram() && !migration_incoming_colo_enabled()) {
+        zero_check = g_malloc(TARGET_PAGE_SIZE);
+    }
+#endif
 
     if (migrate_mapped_ram()) {
         invalid_flags |= (RAM_SAVE_FLAG_HOOK | RAM_SAVE_FLAG_MULTIFD_FLUSH |
@@ -4178,6 +4204,7 @@ static int ram_load_precopy(QEMUFile *f)
 
     while (!ret && !(flags & RAM_SAVE_FLAG_EOS)) {
         ram_addr_t addr;
+        RAMBlock *block = NULL;
         void *host = NULL, *host_bak = NULL;
         uint8_t ch;
 
@@ -4211,8 +4238,7 @@ static int ram_load_precopy(QEMUFile *f)
 
         if (flags & (RAM_SAVE_FLAG_ZERO | RAM_SAVE_FLAG_PAGE |
                      RAM_SAVE_FLAG_XBZRLE)) {
-            RAMBlock *block = ram_block_from_stream(mis, f, flags,
-                                                    RAM_CHANNEL_PRECOPY);
+            block = ram_block_from_stream(mis, f, flags, RAM_CHANNEL_PRECOPY);
 
             host = host_from_ram_block_offset(block, addr);
             /*
@@ -4272,6 +4298,11 @@ static int ram_load_precopy(QEMUFile *f)
                 ret = -EINVAL;
                 break;
             }
+#ifdef CONFIG_LINUX
+            if (zero_check && memfd_page_is_zero(block, addr, zero_check)) {
+                break;
+            }
+#endif
             ram_handle_zero(host, TARGET_PAGE_SIZE);
             break;
 
