@@ -243,7 +243,6 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     Trailer *t = &writer.trailer;
     unsigned length = tcg_ctx->data_gen_ptr ?
                       (void *)tcg_ctx->data_gen_ptr - tb->tc.ptr : tb->tc.size;
-    unsigned total = length + search;
     size_t pad;
     g_autofree uint8_t *copy = NULL;
     Entry e = { 0 };
@@ -259,7 +258,9 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     if (writer.fd < 0 ||
         (t->count + 1) * TB_JMP_SLOTS > LINK_SIZE ||
         DATA_SIZE + (t->count + 1) * TB_STRIDE + t->code_size +
-        total + 64 > INT32_MAX) {
+        length + 64 > INT32_MAX ||
+        (size_t)t->code_size + length + 4096 + writer.bytes->len + tb->size +
+        search + (t->count + 1) * sizeof(Entry) + TABLE_SIZE > INT32_MAX) {
         return;
     }
     pad = -t->code_size & 15;
@@ -273,9 +274,8 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     e.icount = tb->icount;
     e.length = length;
     e.search = search;
-    copy = g_malloc0(pad + total);
+    copy = g_malloc0(pad + length);
     memcpy(copy + pad, tb->tc.ptr, length);
-    memcpy(copy + pad + length, tb->tc.ptr + tb->tc.size, search);
     if (!relocate(copy + pad, &e)) {
         return;
     }
@@ -303,14 +303,15 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
             stl_le_p(p + 16, slot - e.code - off - 20);
         }
     }
-    if (!append(copy, total + pad)) {
+    if (!append(copy, length + pad)) {
         close(writer.fd);
         writer.fd = -1;
         return;
     }
     g_array_append_val(writer.entries, e);
     g_byte_array_append(writer.bytes, (uint8_t *)block.words, e.size);
-    t->code_size += total + pad;
+    g_byte_array_append(writer.bytes, tb->tc.ptr + tb->tc.size, search);
+    t->code_size += length + pad;
     t->count++;
     g_hash_table_insert(writer.ids, tb, GUINT_TO_POINTER(t->count));
 }
@@ -354,6 +355,8 @@ static bool publish(void)
     g_autoptr(GMappedFile) file = NULL;
     uint8_t hash[DIGEST];
 
+    unsigned pad = -writer.bytes->len & 3;
+    g_byte_array_append(writer.bytes, zero, pad);
     t->guest_size = writer.bytes->len;
     if (writer.fd < 0 || !t->count ||
         !append(zero, next - t->code_size) ||
@@ -382,8 +385,8 @@ static bool valid_entry(const Entry *e, const Trailer *t, size_t floor)
         (e->phys & 3) || (e->phys & ~TARGET_PAGE_MASK) + e->size > TARGET_PAGE_SIZE ||
         (e->cflags & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
         !e->length || !e->search || e->code < floor ||
-        (size_t)e->code + e->length + e->search > t->code_size ||
-        (size_t)e->guest + e->size > t->guest_size) {
+        (size_t)e->code + e->length > t->code_size ||
+        (size_t)e->guest + e->size + e->search > t->guest_size) {
         return false;
     }
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
@@ -466,7 +469,7 @@ static bool load_cache(int fd)
         if (!valid_entry(e, &t, floor)) {
             goto fail;
         }
-        floor = e->code + e->length + e->search;
+        floor = e->code + e->length;
         for (unsigned probe = 0; probe < 16; probe++, j++) {
             if (!index[j & mask]) {
                 index[j & mask] = i + 1;
@@ -552,6 +555,14 @@ TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
         return tb;
     }
     return NULL;
+}
+
+const uint8_t *tcg_cache_unwind(const TranslationBlock *tb)
+{
+    size_t id = (tcg_cache_base - DATA_SIZE - (const uint8_t *)tb) / TB_STRIDE;
+    const Entry *e = reader.entries + id - 1;
+
+    return reader.guest + e->guest + e->size;
 }
 
 void tcg_cache_account(uint64_t start)

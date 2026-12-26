@@ -141,6 +141,11 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
     const uint8_t *p = tb->tc.ptr + tb->tc.size;
     int i, j, num_insns = tb->icount;
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_contains(tb->tc.ptr))) {
+        p = tcg_cache_unwind(tb);
+    }
+#endif
     host_pc -= GETPC_ADJ;
 
     if (host_pc < iter_pc) {

@@ -15,6 +15,7 @@ extern const uint8_t *tcg_cache_base;
 extern size_t tcg_cache_size;
 TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest);
 void tcg_cache_reset(void);
+const uint8_t *tcg_cache_unwind(const TranslationBlock *tb);
 void tcg_cache_begin(uint64_t pc);
 void tcg_cache_insn(uint64_t pc, uint32_t insn);
 void tcg_cache_branch(size_t offset, const void *target, bool call);
