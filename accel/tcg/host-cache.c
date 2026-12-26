@@ -19,6 +19,7 @@ enum { MAX_HELPERS = 8192, MAX_FIXUPS = 128, DIGEST = 32 };
 #define TABLE_SIZE (MAX_HELPERS * sizeof(void *))
 #define LINK_SIZE (32u << 20)
 #define DATA_SIZE (LINK_SIZE + TABLE_SIZE)
+#define HUGE_SIZE (2u << 20)
 #define TB_STRIDE ROUND_UP(sizeof(TranslationBlock), 64)
 
 typedef struct {
@@ -411,12 +412,13 @@ static bool load_cache(int fd)
         t.helpers * sizeof(uint32_t) + sizeof(t) + DIGEST != size) {
         return false;
     }
-    area = mmap(NULL, prefix + size, PROT_READ | PROT_WRITE,
+    area = mmap(NULL, prefix + size + HUGE_SIZE, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (area == MAP_FAILED) {
         return false;
     }
-    base = area + prefix;
+    base = QEMU_ALIGN_PTR_UP(area + prefix, HUGE_SIZE);
+    madvise(area, base - area, MADV_HUGEPAGE);
     if (mmap(base, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) != base ||
         !digest(base, size - DIGEST, hash) ||
         memcmp(hash, base + size - DIGEST, DIGEST) ||
@@ -458,6 +460,12 @@ static bool load_cache(int fd)
         mprotect(slots, TABLE_SIZE, PROT_READ)) {
         goto fail;
     }
+    madvise(base, extent, MADV_HUGEPAGE);
+#ifdef MADV_COLLAPSE
+    if (extent >= HUGE_SIZE) {
+        madvise(base, QEMU_ALIGN_DOWN(extent, HUGE_SIZE), MADV_COLLAPSE);
+    }
+#endif
     tcg_cache_base = base;
     tcg_cache_size = t.code_size;
     reader.guest = guest;
@@ -469,7 +477,7 @@ static bool load_cache(int fd)
     return true;
 
  fail:
-    munmap(area, prefix + size);
+    munmap(area, prefix + size + HUGE_SIZE);
     return false;
 }
 
