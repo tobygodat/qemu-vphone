@@ -28,6 +28,7 @@
 #include "exec/replay-core.h"
 #include "exec/icount.h"
 #include "tcg/startup.h"
+#include "tcg/host-cache.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/accel.h"
@@ -82,6 +83,11 @@ bool one_insn_per_tb;
 
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 {
+#ifdef TCG_HOST_CACHE
+    if (running) {
+        tcg_cache_start();
+    }
+#endif
     if (state == RUN_STATE_RESTORE_VM) {
         /*
          * loadvm will update the content of RAM, bypassing the usual

@@ -36,6 +36,7 @@
 #include "tb-internal.h"
 #include "internal-common.h"
 #include "tcg/perf.h"
+#include "tcg/host-cache.h"
 #include "tcg/insn-start-words.h"
 
 TBContext tb_ctx;
@@ -357,6 +358,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
+#ifdef TCG_HOST_CACHE
+    uint64_t start = unlikely(tcg_cache_enabled) ? tcg_cache_time() : 0;
+#endif
 
     qemu_thread_jit_write();
 
@@ -484,6 +488,11 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
         goto buffer_overflow;
     }
     tb->tc.size = gen_code_size;
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_enabled)) {
+        tcg_cache_account(start);
+    }
+#endif
 
     /*
      * For CF_PCREL, attribute all executions of the generated code
