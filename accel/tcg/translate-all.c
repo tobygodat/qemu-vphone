@@ -36,6 +36,7 @@
 #include "tb-internal.h"
 #include "internal-common.h"
 #include "tcg/perf.h"
+#include "tcg/host-cache.h"
 #include "tcg/insn-start-words.h"
 
 TBContext tb_ctx;
@@ -140,6 +141,11 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
     const uint8_t *p = tb->tc.ptr + tb->tc.size;
     int i, j, num_insns = tb->icount;
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_contains(tb->tc.ptr))) {
+        p = tcg_cache_unwind(tb);
+    }
+#endif
     host_pc -= GETPC_ADJ;
 
     if (host_pc < iter_pc) {
@@ -357,6 +363,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
+#ifdef TCG_HOST_CACHE
+    uint64_t start = unlikely(tcg_cache_enabled) ? tcg_cache_time() : 0;
+#endif
 
     qemu_thread_jit_write();
 
@@ -401,6 +410,18 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     tb_set_page_addr1(tb, -1);
     if (phys_pc != -1) {
         tb_lock_page0(phys_pc);
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_base)) {
+            TranslationBlock *cached = tcg_cache_lookup(tb, host_pc);
+
+            if (cached) {
+                tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+                gen_code_buf = NULL;
+                tb = cached;
+                goto link;
+            }
+        }
+#endif
     }
 
     tcg_ctx->gen_tb = tb;
@@ -410,6 +431,11 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
  restart_translate:
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_recording)) {
+        tcg_cache_begin(s.pc);
+    }
+#endif
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
         switch (gen_code_size) {
@@ -484,6 +510,14 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
         goto buffer_overflow;
     }
     tb->tc.size = gen_code_size;
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_enabled)) {
+        tcg_cache_account(start);
+        if (tcg_cache_recording) {
+            tcg_cache_save(tb, search_size);
+        }
+    }
+#endif
 
     /*
      * For CF_PCREL, attribute all executions of the generated code
@@ -563,6 +597,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
         ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
                  CODE_GEN_ALIGN));
 
+#ifdef TCG_HOST_CACHE
+ link:
+#endif
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
     tb->jmp_list_head = (uintptr_t)NULL;
@@ -620,7 +657,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
     if (unlikely(existing_tb != tb)) {
         vphone_ev(VEV_TB_RACE);
 
-        tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+        if (gen_code_buf) {
+            tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
+        }
         tcg_tb_remove(tb);
         return existing_tb;
     }

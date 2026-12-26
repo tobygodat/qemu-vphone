@@ -19,6 +19,7 @@
 #include "qemu/osdep.h"
 #include "exec/target_page.h"
 #include "tcg/tcg-op-common.h"
+#include "tcg/host-cache.h"
 #include "translate.h"
 #include "translate-a64.h"
 #include "host-fpcr.h"
@@ -78,11 +79,31 @@ static int scale_by_log2_tag_granule(DisasContext *s, int x)
 #include "decode-sme-fa64.c.inc"
 #include "decode-a64.c.inc"
 
+#ifdef TCG_HOST_CACHE
+static void a64_cache_key(CPUState *cs, GChecksum *key)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint64_t features[] = {
+        cpu->env.features, cpu->dcz_blocksize, cpu->gm_blocksize,
+        cpu->sve_max_vq, cpu->sve_vq.map, cpu->sme_max_vq, cpu->sme_vq.map,
+        cpu->prop_pauth, cpu->prop_pauth_impdef, cpu->prop_pauth_qarma3,
+        cpu->prop_pauth_qarma5, cpu->prop_pauth_noop,
+        sizeof(CPUARMState), sizeof(CPUState),
+    };
+
+    g_checksum_update(key, (const guchar *)features, sizeof(features));
+    g_checksum_update(key, (const guchar *)&cpu->isar, sizeof(cpu->isar));
+}
+#endif
+
 /* initialize TCG globals.  */
 void a64_translate_init(void)
 {
     int i;
 
+#ifdef TCG_HOST_CACHE
+    tcg_cache_cpu_key = a64_cache_key;
+#endif
     cpu_pc = tcg_global_mem_new_i64(tcg_env,
                                     offsetof(CPUARMState, pc),
                                     "pc");
@@ -13640,6 +13661,11 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     s->pc_curr = pc;
     insn = arm_ldl_code(env, &s->base, pc, s->sctlr_b);
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_collect)) {
+        tcg_cache_insn(pc, insn);
+    }
+#endif
     s->insn = insn;
     s->base.pc_next = pc + 4;
 

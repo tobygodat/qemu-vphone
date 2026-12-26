@@ -39,6 +39,7 @@
 #include "exec/translation-block.h"
 #include "exec/tlb-common.h"
 #include "tcg/startup.h"
+#include "tcg/host-cache.h"
 #include "tcg/tcg-op-common.h"
 
 #if UINTPTR_MAX == UINT32_MAX
@@ -819,6 +820,11 @@ static int tcg_out_pool_finalize(TCGContext *s)
         size_t size = sizeof(tcg_target_ulong) * p->nlong;
         uintptr_t value;
 
+#ifdef TCG_HOST_CACHE
+        if (unlikely(tcg_cache_collect)) {
+            tcg_cache_pool(s->gen_tb, p->label - s->code_buf);
+        }
+#endif
         if (!l || l->nlong != p->nlong || memcmp(l->data, p->data, size)) {
             if (unlikely(a > s->code_gen_highwater)) {
                 return -1;
@@ -2502,6 +2508,11 @@ TCGv_vaddr tcg_constant_vaddr(uintptr_t val)
 
 TCGv_ptr tcg_constant_ptr_int(intptr_t val)
 {
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_collect) && val) {
+        tcg_cache_collect = false;
+    }
+#endif
     return temp_tcgv_ptr(tcg_constant_internal(TCG_TYPE_PTR, val));
 }
 

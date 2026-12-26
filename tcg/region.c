@@ -31,6 +31,7 @@
 #include "qemu/qtree.h"
 #include "qapi/error.h"
 #include "tcg/tcg.h"
+#include "tcg/host-cache.h"
 #include "exec/translation-block.h"
 #include "tcg-internal.h"
 #include "host/cpuinfo.h"
@@ -86,6 +87,11 @@ static size_t tree_size;
 
 bool in_code_gen_buffer(const void *p)
 {
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_contains(p))) {
+        return true;
+    }
+#endif
     /*
      * Much like it is valid to have a pointer to the byte past the
      * end of an array (so long as you don't dereference it), allow
@@ -195,6 +201,11 @@ static struct tcg_region_tree *tc_ptr_to_region_tree(const void *p)
 {
     size_t region_idx;
 
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_contains(p))) {
+        return region_trees;
+    }
+#endif
     /*
      * Like tcg_splitwx_to_rw, with no assert.  The pc may come from
      * a signal handler over which the caller has no control.
@@ -420,6 +431,9 @@ void tcg_region_reset_all(void)
     qemu_mutex_unlock(&region.lock);
 
     tcg_region_tree_reset_all();
+#ifdef TCG_HOST_CACHE
+    tcg_cache_reset();
+#endif
     tcg_tb_arena_reset();
 }
 

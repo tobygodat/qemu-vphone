@@ -26,6 +26,10 @@ On the `vphone` branch:
 
 Build and usage instructions are in vphone-linux; this repository is consumed there as a submodule.
 
+The experimental [shared TCG host code cache](accel/tcg/host-cache.md)
+is off by default. The linked guide covers trusted local files, Linux host
+requirements, and measurements with freestanding AArch64 guests.
+
 For a panel with a known physical density, set `apple-gfx-mmio`'s optional
 `pixels-per-inch` property with an explicit `display-modes` list. The first mode
 defines the native panel size, for example
