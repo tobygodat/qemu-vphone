@@ -20,6 +20,8 @@ void tcg_cache_insn(uint64_t pc, uint32_t insn);
 void tcg_cache_branch(size_t offset, const void *target, bool call);
 void tcg_cache_exit(size_t offset, unsigned index);
 void tcg_cache_save(TranslationBlock *tb, size_t search);
+void tcg_cache_train(TranslationBlock *from, int n, TranslationBlock *to);
+void tcg_cache_link(TranslationBlock *tb, int n, uintptr_t addr);
 void tcg_cache_start(void);
 void tcg_cache_account(uint64_t start);
 

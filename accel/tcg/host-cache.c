@@ -17,6 +17,8 @@
 
 enum { MAX_HELPERS = 8192, MAX_FIXUPS = 128, DIGEST = 32 };
 #define TABLE_SIZE (MAX_HELPERS * sizeof(void *))
+#define LINK_SIZE (32u << 20)
+#define DATA_SIZE (LINK_SIZE + TABLE_SIZE)
 #define TB_STRIDE ROUND_UP(sizeof(TranslationBlock), 64)
 
 typedef struct {
@@ -49,6 +51,7 @@ static struct {
     char *path, *temp;
     QemuMutex lock;
     GArray *entries;
+    GHashTable *ids;
     GByteArray *bytes;
     uint32_t offsets[MAX_HELPERS];
     Trailer trailer;
@@ -176,7 +179,7 @@ void tcg_cache_exit(size_t offset, unsigned index)
 static bool relocate(uint8_t *code, Entry *e)
 {
     Trailer *t = &writer.trailer;
-    intptr_t tb = -(intptr_t)(TABLE_SIZE + (t->count + 1) * TB_STRIDE);
+    intptr_t tb = -(intptr_t)(DATA_SIZE + (t->count + 1) * TB_STRIDE);
 
     for (unsigned i = 0; i < block.nfix; i++) {
         const Fixup *f = &block.fix[i];
@@ -237,7 +240,8 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     }
     QEMU_LOCK_GUARD(&writer.lock);
     if (writer.fd < 0 ||
-        TABLE_SIZE + (t->count + 1) * TB_STRIDE + t->code_size +
+        (t->count + 1) * TB_JMP_SLOTS > LINK_SIZE ||
+        DATA_SIZE + (t->count + 1) * TB_STRIDE + t->code_size +
         total + 64 > INT32_MAX) {
         return;
     }
@@ -259,17 +263,26 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     }
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
         unsigned off = tb->jmp_insn_offset[n] - 1;
-        intptr_t slot = -(intptr_t)(TABLE_SIZE + (t->count + 1) * TB_STRIDE)
+        intptr_t slot = -(intptr_t)(DATA_SIZE + (t->count + 1) * TB_STRIDE)
                         + offsetof(TranslationBlock, jmp_target_addr[n]);
+        intptr_t flag = -(intptr_t)(TABLE_SIZE + (t->count + 1) * TB_JMP_SLOTS)
+                        + n;
 
         e.reset[n] = tb->jmp_reset_offset[n];
         if (e.reset[n] != TB_JMP_OFFSET_INVALID) {
-            if (off >= e.length || off + 6 > e.reset[n] ||
+            uint8_t *p;
+
+            if (off >= e.length || off + 20 != e.reset[n] ||
                 copy[pad + off] != 0xe9) {
                 return;
             }
-            memcpy(copy + pad + off, "\xff\x25", 2);
-            stl_le_p(copy + pad + off + 2, slot - e.code - off - 6);
+            p = copy + pad + off;
+            memcpy(p, "\x80\x3d", 2);
+            stl_le_p(p + 2, flag - e.code - off - 7);
+            memcpy(p + 6, "\x00\x74\x05\xe9", 4);
+            stl_le_p(p + 10, 0);
+            memcpy(p + 14, "\xff\x25", 2);
+            stl_le_p(p + 16, slot - e.code - off - 20);
         }
     }
     if (!append(copy, total + pad)) {
@@ -281,6 +294,38 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     g_byte_array_append(writer.bytes, (uint8_t *)block.words, e.size);
     t->code_size += total + pad;
     t->count++;
+    g_hash_table_insert(writer.ids, tb, GUINT_TO_POINTER(t->count));
+}
+
+void tcg_cache_train(TranslationBlock *from, int n, TranslationBlock *to)
+{
+    unsigned src, dst;
+
+    QEMU_LOCK_GUARD(&writer.lock);
+    src = GPOINTER_TO_UINT(g_hash_table_lookup(writer.ids, from));
+    dst = GPOINTER_TO_UINT(g_hash_table_lookup(writer.ids, to));
+    if (src && dst && writer.fd >= 0) {
+        Entry *e = &g_array_index(writer.entries, Entry, src - 1);
+        Entry *d = &g_array_index(writer.entries, Entry, dst - 1);
+        int64_t end = e->code + e->reset[n];
+        int32_t disp = d->code - (end - 6);
+
+        if (e->reset[n] != TB_JMP_OFFSET_INVALID &&
+            pwrite(writer.fd, &disp, 4, end - 10) != 4) {
+            close(writer.fd);
+            writer.fd = -1;
+        }
+    }
+}
+
+void tcg_cache_link(TranslationBlock *tb, int n, uintptr_t addr)
+{
+    const uint8_t *p = tb->tc.ptr + tb->jmp_reset_offset[n] - 20;
+    uint8_t *flag = (uint8_t *)p + 7 + (int32_t)ldl_le_p(p + 2);
+    uintptr_t predicted = (uintptr_t)p + 14 + (int32_t)ldl_le_p(p + 10);
+
+    qatomic_set(&tb->jmp_target_addr[n], addr);
+    qatomic_set(flag, addr == predicted);
 }
 
 static bool publish(void)
@@ -324,7 +369,8 @@ static bool valid_entry(const Entry *e, const Trailer *t, size_t floor)
         return false;
     }
     for (int n = 0; n < TB_JMP_SLOTS; n++) {
-        if (e->reset[n] != TB_JMP_OFFSET_INVALID && e->reset[n] >= e->length) {
+        if (e->reset[n] != TB_JMP_OFFSET_INVALID &&
+            (e->reset[n] < 20 || e->reset[n] >= e->length)) {
             return false;
         }
     }
@@ -357,8 +403,9 @@ static bool load_cache(int fd)
         return false;
     }
     extent = ROUND_UP((size_t)t.code_size, 4096);
-    prefix = ROUND_UP(TABLE_SIZE + t.count * TB_STRIDE, 4096);
-    if (prefix + extent > INT32_MAX ||
+    prefix = ROUND_UP(DATA_SIZE + t.count * TB_STRIDE, 4096);
+    if ((size_t)t.count * TB_JMP_SLOTS > LINK_SIZE ||
+        prefix + extent > INT32_MAX ||
         extent + t.count * sizeof(Entry) + t.guest_size +
         t.helpers * sizeof(uint32_t) + sizeof(t) + DIGEST != size) {
         return false;
@@ -428,10 +475,13 @@ static bool load_cache(int fd)
 void tcg_cache_reset(void)
 {
     if (tcg_cache_base) {
-        size_t bytes = ROUND_UP(reader.count * TB_STRIDE, 4096);
+        size_t bytes = LINK_SIZE + ROUND_UP(reader.count * TB_STRIDE, 4096);
         void *end = (void *)tcg_cache_base - TABLE_SIZE;
 
         madvise(end - bytes, bytes, MADV_DONTNEED);
+    }
+    if (tcg_cache_recording) {
+        g_hash_table_remove_all(writer.ids);
     }
 }
 
@@ -456,7 +506,7 @@ TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
             qatomic_inc(&mismatch);
             continue;
         }
-        tb = (void *)tcg_cache_base - TABLE_SIZE - id * TB_STRIDE;
+        tb = (void *)tcg_cache_base - DATA_SIZE - id * TB_STRIDE;
         if (qatomic_cmpxchg(&tb->tc.ptr, NULL, tcg_cache_base + e->code)) {
             continue;
         }
@@ -530,6 +580,7 @@ void tcg_cache_start(void)
         writer.fd = g_mkstemp_full(writer.temp, O_CLOEXEC | O_RDWR, 0600);
         if (writer.fd >= 0) {
             qemu_mutex_init(&writer.lock);
+            writer.ids = g_hash_table_new(g_direct_hash, g_direct_equal);
             writer.entries = g_array_new(false, false, sizeof(Entry));
             writer.bytes = g_byte_array_new();
             tcg_cache_recording = true;

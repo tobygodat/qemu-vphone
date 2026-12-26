@@ -935,7 +935,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 
 #ifdef TCG_HOST_CACHE
     if (unlikely(tcg_cache_contains(tb->tc.ptr))) {
-        qatomic_set(&tb->jmp_target_addr[n], addr);
+        tcg_cache_link(tb, n, addr);
         return;
     }
 #endif
@@ -971,6 +971,11 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 
     /* patch the native jump address */
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
+#ifdef TCG_HOST_CACHE
+    if (unlikely(tcg_cache_recording)) {
+        tcg_cache_train(tb, n, tb_next);
+    }
+#endif
 
     /* add in TB jmp list */
     tb->jmp_list_next[n] = tb_next->jmp_list_head;

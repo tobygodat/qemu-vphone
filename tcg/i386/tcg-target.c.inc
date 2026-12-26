@@ -2846,7 +2846,7 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     }
 #ifdef TCG_HOST_CACHE
     if (unlikely(tcg_cache_collect)) {
-        tcg_out8(s, 0x90);
+        tcg_out_nopn(s, vphone_far_tb() ? 9 : 15);
     }
 #endif
     set_jmp_reset_offset(s, which);
