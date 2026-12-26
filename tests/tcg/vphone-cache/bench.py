@@ -71,17 +71,24 @@ def memory(elf, answer, mode, count, path):
             private = sum(map(int, re.findall(r'^Private_(?:Dirty|Clean):\s+(\d+)',
                                               maps, re.M)))
             rx = 0
+            huge = 0
             for area in re.split(r'(?=^[0-9a-f]+-[0-9a-f]+ )', maps, flags=re.M):
                 if ' r-xp ' in area and str(path) in area:
-                    rx += int(re.search(r'^Shared_Clean:\s+(\d+)', area, re.M)[1])
+                    if int(re.search(r'^Private_Dirty:\s+(\d+)', area, re.M)[1]):
+                        raise RuntimeError('executable page went private')
+                    rx += sum(map(int, re.findall(
+                        r'^Shared_(?:Dirty|Clean):\s+(\d+)', area, re.M)))
+                    huge += sum(map(int, re.findall(
+                        r'^(?:Shmem|File)PmdMapped:\s+(\d+)', area, re.M)))
             if mode.startswith('read:') and not rx:
-                raise RuntimeError('no clean shared executable pages')
-            yield dict(private_MiB=private / 1024, shared_RX_MiB=rx / 1024)
+                raise RuntimeError('no shared executable pages')
+            yield dict(private_MiB=private / 1024, shared_RX_MiB=rx / 1024,
+                       huge_RX_MiB=huge / 1024)
 
 
 def bench(args, tmp):
     cache = tmp / 'cache'
-    modes = ['stats', f'read:{cache}']
+    modes = ['', f'read:{cache}']
     cases = {m: [] for m in modes}
     mem = {m: [] for m in modes}
     seed = 183
@@ -92,8 +99,12 @@ def bench(args, tmp):
     for i in range(args.runs):
         for mode in modes[::(-1)**i]:
             sample = measure(elf, answer, mode)
-            if sample['generated'] + sample['hits'] < args.blocks:
-                raise RuntimeError(sample)
+            if not mode:
+                instrumented = measure(elf, answer, 'stats')
+                if instrumented['generated'] < args.blocks:
+                    raise RuntimeError(instrumented)
+                for field in ['generated', 'translation_cpu_ms']:
+                    sample[field] = instrumented[field]
             if mode.startswith('read:') and sample['hits'] < .95 * args.blocks:
                 raise RuntimeError(sample)
             cases[mode].append(sample)
@@ -103,7 +114,7 @@ def bench(args, tmp):
         for mode in modes[::(-1)**i]:
             mem[mode].extend(memory(held, result, mode, args.phones, cache))
     for mode in modes:
-        print(mode)
+        print(mode or 'off (translation CPU measured separately)')
         for group in [cases[mode], mem[mode]]:
             for field in group[0]:
                 report(field, [x[field] for x in group])
