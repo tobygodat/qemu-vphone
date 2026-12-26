@@ -243,27 +243,30 @@ void tcg_cache_save(TranslationBlock *tb, size_t search)
     Trailer *t = &writer.trailer;
     unsigned length = tcg_ctx->data_gen_ptr ?
                       (void *)tcg_ctx->data_gen_ptr - tb->tc.ptr : tb->tc.size;
-    size_t pad;
+    size_t pad, count, extent, prefix, guest_size;
     g_autofree uint8_t *copy = NULL;
     Entry e = { 0 };
 
     if (!tcg_cache_collect || !block.count || tb->icount != block.count ||
-        tb->size != block.count * 4 || search > UINT16_MAX ||
+        tb->size != block.count * 4 || !search || search > UINT16_MAX ||
+        !length || length > UINT16_MAX ||
         tb_page_addr0(tb) == -1 || tb_page_addr1(tb) != -1 ||
         (tb->cflags & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
         cpu_generation != cpu_list_generation_id_get()) {
         return;
     }
     QEMU_LOCK_GUARD(&writer.lock);
-    if (writer.fd < 0 ||
-        (t->count + 1) * TB_JMP_SLOTS > LINK_SIZE ||
-        DATA_SIZE + (t->count + 1) * TB_STRIDE + t->code_size +
-        length + 64 > INT32_MAX ||
-        (size_t)t->code_size + length + 4096 + writer.bytes->len + tb->size +
-        search + (t->count + 1) * sizeof(Entry) + TABLE_SIZE > INT32_MAX) {
+    count = t->count + 1;
+    pad = -t->code_size & 15;
+    extent = ROUND_UP(t->code_size + pad + length, 4096);
+    prefix = ROUND_UP(DATA_SIZE + count * TB_STRIDE, 4096);
+    guest_size = ROUND_UP(writer.bytes->len + tb->size + search, 4);
+    if (writer.fd < 0 || count * TB_JMP_SLOTS > LINK_SIZE ||
+        prefix + extent > INT32_MAX ||
+        extent + count * sizeof(Entry) + guest_size + TABLE_SIZE +
+        sizeof(*t) + DIGEST > INT32_MAX) {
         return;
     }
-    pad = -t->code_size & 15;
     e.phys = tb_page_addr0(tb);
     e.cs_base = tb->cs_base;
     e.flags = tb->flags;
@@ -520,11 +523,25 @@ void tcg_cache_reset(void)
         size_t bytes = LINK_SIZE + ROUND_UP(reader.count * TB_STRIDE, 4096);
         void *end = (void *)tcg_cache_base - TABLE_SIZE;
 
-        madvise(end - bytes, bytes, MADV_DONTNEED);
+        if (madvise(end - bytes, bytes, MADV_DONTNEED)) {
+            memset(end - bytes, 0, bytes);
+        }
     }
     if (tcg_cache_recording) {
         g_hash_table_remove_all(writer.ids);
     }
+}
+
+static bool guest_matches(const Entry *e, const uint32_t *guest)
+{
+    const uint8_t *saved = reader.guest + e->guest;
+
+    for (int i = 0; i < e->icount; i++) {
+        if (qatomic_read(guest + i) != ldl_le_p(saved + 4 * i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
@@ -545,7 +562,7 @@ TranslationBlock *tcg_cache_lookup(TranslationBlock *key, const void *guest)
             e->flags != key->flags || e->cflags != key->cflags) {
             continue;
         }
-        if (memcmp(guest, reader.guest + e->guest, e->size)) {
+        if (!guest_matches(e, guest)) {
             qatomic_inc(&mismatch);
             continue;
         }
