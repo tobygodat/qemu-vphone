@@ -1124,7 +1124,19 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
             tlb_n_used_entries_dec(cpu, midx);
         }
-        tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
+    }
+    if (len == TARGET_PAGE_SIZE) {
+        tlb_flush_vtlb_page_mask_locked(cpu, midx, addr, mask);
+        return;
+    }
+    for (int k = 0; k < CPU_VTLB_SIZE; k++) {
+        CPUTLBEntry *entry = &d->vtable[k];
+        vaddr page = vphone_entry_page(entry);
+
+        if (page != (vaddr)-1 && ((page - addr) & mask) < len &&
+            tlb_flush_entry_mask_locked(entry, page, mask)) {
+            tlb_n_used_entries_dec(cpu, midx);
+        }
     }
 }
 
