@@ -72,7 +72,7 @@ void (*tcg_cache_cpu_key)(CPUState *cpu, GChecksum *key);
 const void *tcg_cache_return;
 const uint8_t *tcg_cache_base;
 size_t tcg_cache_size;
-static uint64_t generated, cpu_ns, hits, mismatch;
+static uint64_t generated, generation_ns, hits, mismatch;
 static unsigned cpu_generation;
 
 static bool digest(const void *p, size_t len, uint8_t out[DIGEST])
@@ -567,7 +567,7 @@ const uint8_t *tcg_cache_unwind(const TranslationBlock *tb)
 
 void tcg_cache_account(uint64_t start)
 {
-    qatomic_add(&cpu_ns, tcg_cache_time() - start);
+    qatomic_add(&generation_ns, tcg_cache_time() - start);
     qatomic_inc(&generated);
 }
 
@@ -584,9 +584,9 @@ static void cache_finish(void)
             writer.fd = -1;
         }
     }
-    info_report("TCG_A64_CACHE generated=%" PRIu64 " cpu_ns=%" PRIu64
+    info_report("TCG_A64_CACHE generated=%" PRIu64 " generation_ns=%" PRIu64
                 " hits=%" PRIu64 " mismatch=%" PRIu64 " saved=%u helpers=%u",
-                generated, cpu_ns, hits, mismatch,
+                generated, generation_ns, hits, mismatch,
                 writer.trailer.count, writer.trailer.helpers + reader.helpers);
 }
 
